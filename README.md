@@ -64,7 +64,7 @@ The room name isn't case sensitive, the password is. Rooms are the same for ever
 
 ## Good to know
 
-- Android only. It uses Google's Nearby Connections, which has no usable iPhone version.
+- Android only for now. Google does publish an iPhone version of Nearby Connections, but on iPhone it connects over Wi-Fi networks rather than Wi-Fi Direct, so iPhone-to-Android links in a moving car are unproven. An iPhone version is being looked into.
 - Range depends on the cars, the road and your phones. Metal bodies and hills cut it down, and you should test in real traffic before relying on it.
 - In a private room, relaying needs a chain of phones that can each reach the next. A member who is out of reach of everyone else can't hear or be heard.
 - Private rooms are new and haven't been tested on real phones yet. Please report what you see.
