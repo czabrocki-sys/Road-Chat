@@ -2,6 +2,7 @@ package app.roadchatter
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -10,11 +11,18 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputFilter
+import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
@@ -26,6 +34,12 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var powerButton: Button
     private lateinit var pttButton: Button
+    private lateinit var nameInput: EditText
+    private lateinit var deviceHeader: TextView
+    private lateinit var deviceList: LinearLayout
+    private var lastDeviceKey = ""
+
+    private val prefs by lazy { getSharedPreferences("roadchatter", Context.MODE_PRIVATE) }
 
     private val ui = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
@@ -37,6 +51,11 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        )
+        channel = prefs.getInt("channel", 19)
         buildUi()
     }
 
@@ -48,6 +67,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         ui.removeCallbacks(ticker)
         Radio.setTalking(false) // never leave the mic open when the screen goes away
+        saveSettings()
         super.onPause()
     }
 
@@ -58,7 +78,8 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#111418"))
-            setPadding(pad, pad * 2, pad, pad)
+            setPadding(pad, pad + dp(12), pad, pad)
+            isFocusableInTouchMode = true // keeps the name box from grabbing focus on launch
         }
 
         root.addView(label("ROADCHATTER", 14f, "#8A94A3", Gravity.CENTER))
@@ -69,21 +90,56 @@ class MainActivity : Activity() {
         }
         val minus = squareButton("-") { changeChannel(-1) }
         val plus = squareButton("+") { changeChannel(+1) }
-        channelText = label("CH 19", 44f, "#FFFFFF", Gravity.CENTER)
-        channelRow.addView(minus, LinearLayout.LayoutParams(dp(72), dp(72)))
+        channelText = label("CH $channel", 44f, "#FFFFFF", Gravity.CENTER)
+        channelRow.addView(minus, LinearLayout.LayoutParams(dp(64), dp(64)))
         channelRow.addView(channelText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        channelRow.addView(plus, LinearLayout.LayoutParams(dp(72), dp(72)))
-        root.addView(channelRow, matchWrap(top = dp(16)))
+        channelRow.addView(plus, LinearLayout.LayoutParams(dp(64), dp(64)))
+        root.addView(channelRow, matchWrap(top = dp(8)))
+
+        nameInput = EditText(this).apply {
+            setText(prefs.getString("name", "") ?: "")
+            hint = "Your name (shown to others)"
+            setHintTextColor(Color.parseColor("#6B7480"))
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            filters = arrayOf(InputFilter.LengthFilter(20))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            background = pill("#2A2E35")
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setOnEditorActionListener { v, _, _ ->
+                applyName()
+                hideKeyboard(v)
+                v.clearFocus()
+                true
+            }
+        }
+        root.addView(nameInput, matchWrap(top = dp(10)))
 
         powerButton = Button(this).apply {
             textSize = 18f
             setTextColor(Color.WHITE)
             setOnClickListener { togglePower() }
         }
-        root.addView(powerButton, matchWrap(top = dp(16)))
+        root.addView(powerButton, matchWrap(top = dp(10)))
 
         statusText = label("", 18f, "#8A94A3", Gravity.CENTER)
-        root.addView(statusText, matchWrap(top = dp(16)))
+        root.addView(statusText, matchWrap(top = dp(8)))
+
+        deviceHeader = label("", 13f, "#8A94A3", Gravity.START)
+        root.addView(deviceHeader, matchWrap(top = dp(10)))
+
+        deviceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            addView(deviceList)
+            background = pill("#181C22")
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+                .apply { topMargin = dp(6) }
+        )
 
         pttButton = Button(this).apply {
             textSize = 28f
@@ -101,9 +157,8 @@ class MainActivity : Activity() {
         }
         root.addView(
             pttButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-            ).apply { topMargin = dp(20) }
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.5f)
+                .apply { topMargin = dp(14) }
         )
 
         setContentView(root)
@@ -129,6 +184,8 @@ class MainActivity : Activity() {
             radius = 28
         )
 
+        renderDevices()
+
         if (Radio.running) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
@@ -136,15 +193,70 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Rebuilds the list only when something about it actually changed. */
+    private fun renderDevices() {
+        val devs = if (Radio.running) Radio.devices() else emptyList()
+        val key = "${Radio.running}:$channel:" +
+            devs.joinToString(",") { "${it.id}/${it.name}/${it.connected}/${it.talking}" }
+        if (key == lastDeviceKey) return
+        lastDeviceKey = key
+
+        deviceHeader.text = if (Radio.running) {
+            "CHANNEL $channel: ${devs.count { it.connected }} connected, ${devs.size} in range"
+        } else {
+            "NEARBY DEVICES"
+        }
+
+        deviceList.removeAllViews()
+        if (devs.isEmpty()) {
+            val hint = if (Radio.running) "Searching for other phones on this channel..." else "Go on air to see who's around."
+            deviceList.addView(label(hint, 15f, "#6B7480", Gravity.START))
+        }
+        for (d in devs) {
+            val (color, tag) = when {
+                d.talking -> "#E5484D" to "talking"
+                d.connected -> "#2EB872" to "connected"
+                else -> "#8A94A3" to "in range"
+            }
+            deviceList.addView(
+                TextView(this).apply {
+                    text = "\u25CF  ${d.name}  -  $tag"
+                    textSize = 17f
+                    setTextColor(Color.parseColor(color))
+                    setPadding(0, dp(6), 0, dp(6))
+                }
+            )
+        }
+    }
+
     // ---- actions ----------------------------------------------------------
+
+    private fun currentName(): String = nameInput.text.toString().trim().ifBlank { "Driver" }
+
+    private fun saveSettings() {
+        prefs.edit()
+            .putString("name", nameInput.text.toString().trim())
+            .putInt("channel", channel)
+            .apply()
+    }
+
+    /** Saves the name and, if already on air, rejoins so others see the new name. */
+    private fun applyName() {
+        saveSettings()
+        if (Radio.running) Radio.start(this, channel, currentName())
+    }
 
     private fun changeChannel(delta: Int) {
         channel = ((channel - 1 + delta + 40) % 40) + 1
-        if (Radio.running) Radio.start(this, channel) // retune
+        saveSettings()
+        if (Radio.running) Radio.start(this, channel, currentName()) // retune
         render()
     }
 
     private fun togglePower() {
+        hideKeyboard(nameInput)
+        nameInput.clearFocus()
+        saveSettings()
         if (Radio.running) {
             Radio.stop()
             stopService(Intent(this, KeepAliveService::class.java))
@@ -158,7 +270,7 @@ class MainActivity : Activity() {
 
     private fun goOnAir() {
         startForegroundService(Intent(this, KeepAliveService::class.java))
-        Radio.start(this, channel)
+        Radio.start(this, channel, currentName())
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
@@ -167,7 +279,9 @@ class MainActivity : Activity() {
             goOnAir()
         } else {
             Toast.makeText(
-                this, "RoadChatter needs mic and Nearby permissions to work", Toast.LENGTH_LONG
+                this,
+                "RoadChatter needs mic, location and Nearby permissions to work",
+                Toast.LENGTH_LONG
             ).show()
         }
         render()
@@ -176,8 +290,12 @@ class MainActivity : Activity() {
     // ---- permissions ------------------------------------------------------
 
     private fun allPermissions(): List<String> {
-        val p = mutableListOf(Manifest.permission.RECORD_AUDIO)
-        if (Build.VERSION.SDK_INT <= 32) p += Manifest.permission.ACCESS_FINE_LOCATION
+        val p = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            // Bluetooth scanning only returns results with location granted, on every Android version.
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
         if (Build.VERSION.SDK_INT >= 31) {
             p += Manifest.permission.BLUETOOTH_ADVERTISE
             p += Manifest.permission.BLUETOOTH_CONNECT
@@ -200,6 +318,10 @@ class MainActivity : Activity() {
     // ---- small view helpers -----------------------------------------------
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun hideKeyboard(v: View) {
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(v.windowToken, 0)
+    }
 
     private fun label(text: String, size: Float, color: String, gravity: Int) =
         TextView(this).apply {

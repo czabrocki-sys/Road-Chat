@@ -6,6 +6,8 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
@@ -25,11 +27,15 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
+/** One phone in range on this channel. */
+data class Dev(val id: String, val name: String, val connected: Boolean, val talking: Boolean)
+
 /**
  * The whole "radio": CB-style public channels over Nearby Connections.
  *
  * - Every phone on the same channel both advertises and discovers (P2P_CLUSTER),
  *   so anyone in range on that channel auto-connects. No accounts, no server.
+ * - Each phone advertises "<display name>|<random id>"; the part before the bar is shown to others.
  * - Push-to-talk: while talking, mic audio is G.711 mu-law encoded (8 kHz, 64 kbps)
  *   and sent in 40 ms frames to every connected phone.
  * - Several people talking at once just get interleaved (that's the CB chaos).
@@ -38,10 +44,19 @@ object Radio {
     private const val RATE = 8000
     private const val FRAME = 320 // samples per frame = 40 ms at 8 kHz
     private const val MAX_QUEUED_FRAMES = 10 // cap playback lag at ~0.4 s
+    private const val TALKING_WINDOW_MS = 600L
 
-    private val myName: String = UUID.randomUUID().toString().take(8) // random, per launch
-    private val peers = HashSet<String>()
+    private val uid: String = UUID.randomUUID().toString().take(6) // random, per launch
+    private var myName = "Driver|$uid"
+
+    // All of these are guarded by synchronized(peers).
+    private val peers = HashSet<String>()              // connected endpoint ids
+    private val found = HashSet<String>()              // endpoint ids currently seen by discovery
+    private val rawNames = HashMap<String, String>()   // endpoint id -> "<name>|<id>"
+    private val lastHeard = HashMap<String, Long>()    // endpoint id -> last audio time
+
     private val playQueue = LinkedBlockingQueue<ByteArray>()
+    private val main = Handler(Looper.getMainLooper())
 
     private lateinit var client: ConnectionsClient
     private var player: Thread? = null
@@ -50,13 +65,14 @@ object Radio {
     @Volatile var running = false
         private set
     @Volatile private var talking = false
-    @Volatile private var lastRx = 0L
     @Volatile private var error: String? = null
 
     // ---- public API -------------------------------------------------------
 
-    fun start(ctx: Context, channel: Int) {
+    fun start(ctx: Context, channel: Int, displayName: String) {
         if (running) stop()
+        val clean = displayName.replace("|", "").trim().take(20).ifBlank { "Driver" }
+        myName = "$clean|$uid"
         client = Nearby.getConnectionsClient(ctx.applicationContext)
         running = true
         error = null
@@ -83,7 +99,12 @@ object Radio {
             client.stopDiscovery()
             client.stopAllEndpoints()
         }
-        synchronized(peers) { peers.clear() }
+        synchronized(peers) {
+            peers.clear()
+            found.clear()
+            rawNames.clear()
+            lastHeard.clear()
+        }
         playQueue.clear()
         player?.interrupt()
     }
@@ -100,56 +121,112 @@ object Radio {
 
     fun isTalking() = talking
 
-    fun isReceiving() = SystemClock.elapsedRealtime() - lastRx < 600
+    fun isReceiving() = speakerName() != null
 
     fun peerCount(): Int = synchronized(peers) { peers.size }
 
+    /** Everyone seen or connected on this channel, connected first, then A-Z. */
+    fun devices(): List<Dev> = synchronized(peers) {
+        val now = SystemClock.elapsedRealtime()
+        // Group by the advertised name ("<name>|<random id>") so one phone shows up once,
+        // even if Nearby hands us different endpoint ids for discovery and for the connection.
+        rawNames.entries.groupBy({ it.value }, { it.key }).map { (raw, ids) ->
+            Dev(
+                id = raw,
+                name = display(raw),
+                connected = ids.any { peers.contains(it) },
+                talking = ids.any { val heard = lastHeard[it]; heard != null && now - heard < TALKING_WINDOW_MS }
+            )
+        }.sortedWith(compareByDescending<Dev> { it.connected }.thenBy { it.name.lowercase() })
+    }
+
     fun statusLine(): String {
         val err = error
+        val speaker = speakerName()
         return when {
             !running -> "OFF AIR"
             err != null -> err
             talking -> "TRANSMITTING"
-            isReceiving() -> "RECEIVING"
-            else -> "Listening - ${peerCount()} nearby"
+            speaker != null -> "RECEIVING: $speaker"
+            else -> "Listening - ${peerCount()} connected"
         }
+    }
+
+    // ---- helpers ----------------------------------------------------------
+
+    private fun display(raw: String): String = raw.substringBefore('|').ifBlank { "Unknown" }
+
+    private fun speakerName(): String? = synchronized(peers) {
+        val now = SystemClock.elapsedRealtime()
+        val loudest = lastHeard.entries
+            .filter { now - it.value < TALKING_WINDOW_MS }
+            .maxByOrNull { it.value }
+        loudest?.let { display(rawNames[it.key] ?: "") }
+    }
+
+    private fun requestTo(id: String) {
+        if (!running) return
+        client.requestConnection(myName, id, connectionCallback)
+            .addOnFailureListener { /* already connecting or out of range; the retry below covers it */ }
     }
 
     // ---- Nearby callbacks -------------------------------------------------
 
     private val connectionCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(id: String, info: ConnectionInfo) {
+            synchronized(peers) { rawNames[id] = info.endpointName }
             // Public channel: accept everybody.
             client.acceptConnection(id, payloadCallback)
         }
 
         override fun onConnectionResult(id: String, result: ConnectionResolution) {
-            if (result.status.isSuccess) synchronized(peers) { peers.add(id) }
+            if (result.status.isSuccess) {
+                synchronized(peers) { peers.add(id) }
+                return
+            }
+            // Failed: if we're the side that initiates and they're still in range, try again shortly.
+            val raw = synchronized(peers) { if (found.contains(id)) rawNames[id] else null }
+            if (raw != null && myName < raw) {
+                main.postDelayed({
+                    val stillWanted = synchronized(peers) { found.contains(id) && !peers.contains(id) }
+                    if (running && stillWanted) requestTo(id)
+                }, 2500)
+            }
         }
 
         override fun onDisconnected(id: String) {
-            synchronized(peers) { peers.remove(id) }
+            synchronized(peers) {
+                peers.remove(id)
+                lastHeard.remove(id)
+                if (!found.contains(id)) rawNames.remove(id)
+            }
         }
     }
 
     private val discoveryCallback = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(id: String, info: DiscoveredEndpointInfo) {
+            val connected = synchronized(peers) {
+                found.add(id)
+                rawNames[id] = info.endpointName
+                peers.contains(id)
+            }
             // Only the phone with the smaller name initiates, so two phones
             // don't both request a connection to each other at the same time.
-            val known = synchronized(peers) { peers.contains(id) }
-            if (!known && myName < info.endpointName) {
-                client.requestConnection(myName, id, connectionCallback)
-                    .addOnFailureListener { /* already connecting or out of range; retry on next sighting */ }
-            }
+            if (!connected && myName < info.endpointName) requestTo(id)
         }
 
-        override fun onEndpointLost(id: String) {}
+        override fun onEndpointLost(id: String) {
+            synchronized(peers) {
+                found.remove(id)
+                if (!peers.contains(id)) rawNames.remove(id)
+            }
+        }
     }
 
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(id: String, payload: Payload) {
             val bytes = payload.asBytes() ?: return
-            lastRx = SystemClock.elapsedRealtime()
+            synchronized(peers) { lastHeard[id] = SystemClock.elapsedRealtime() }
             while (playQueue.size >= MAX_QUEUED_FRAMES) playQueue.poll()
             playQueue.offer(bytes)
         }
