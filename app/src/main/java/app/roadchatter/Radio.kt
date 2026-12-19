@@ -23,9 +23,9 @@ import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
-import org.concentus.OpusApplication
-import org.concentus.OpusDecoder
-import org.concentus.OpusEncoder
+import io.github.jaredmdobson.concentus.OpusApplication
+import io.github.jaredmdobson.concentus.OpusDecoder
+import io.github.jaredmdobson.concentus.OpusEncoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
@@ -377,7 +377,7 @@ object Radio {
                             0
                         }
                         if (n > 0) {
-                            for (i in 0 until minOf(n, FRAME)) mix[i] += pcm[i]
+                            for (i in 0 until minOf(n, FRAME)) mix[i] = mix[i] + pcm[i].toInt()
                             active++
                         }
                     }
