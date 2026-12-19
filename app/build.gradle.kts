@@ -41,4 +41,6 @@ android {
 dependencies {
     // The only dependency: Google's Nearby Connections (device-to-device, no server).
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
+    // Pure-Java Opus codec (wideband voice at ~24 kbps).
+    implementation("io.github.jaredmdobson:concentus:1.0.2")
 }

@@ -11,6 +11,7 @@ import android.os.Looper
 import android.os.SystemClock
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
+import com.google.android.gms.nearby.connection.BandwidthInfo
 import com.google.android.gms.nearby.connection.ConnectionInfo
 import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback
 import com.google.android.gms.nearby.connection.ConnectionResolution
@@ -22,13 +23,21 @@ import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
+import org.concentus.OpusApplication
+import org.concentus.OpusDecoder
+import org.concentus.OpusEncoder
 import java.util.UUID
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
-/** One phone in range on this channel. */
-data class Dev(val id: String, val name: String, val connected: Boolean, val talking: Boolean)
+/** One phone in range on this channel. quality: 0 unknown, 1 low, 2 medium, 3 high. */
+data class Dev(
+    val id: String,
+    val name: String,
+    val connected: Boolean,
+    val talking: Boolean,
+    val quality: Int = 0
+)
 
 /**
  * The whole "radio": CB-style public channels over Nearby Connections.
@@ -36,15 +45,23 @@ data class Dev(val id: String, val name: String, val connected: Boolean, val tal
  * - Every phone on the same channel both advertises and discovers (P2P_CLUSTER),
  *   so anyone in range on that channel auto-connects. No accounts, no server.
  * - Each phone advertises "<display name>|<random id>"; the part before the bar is shown to others.
- * - Push-to-talk: while talking, mic audio is G.711 mu-law encoded (8 kHz, 64 kbps)
- *   and sent in 40 ms frames to every connected phone.
- * - Several people talking at once just get interleaved (that's the CB chaos).
+ * - Push-to-talk: mic audio is encoded as 16 kHz wideband Opus (24 kbps, 20 ms frames)
+ *   and sent to every connected phone. Each payload is 1 type byte + the Opus packet.
+ * - Each remote speaker gets their own decoder and jitter buffer, and speakers are mixed,
+ *   so two people talking at once overlap cleanly (CB chaos, minus the garbling).
  */
 object Radio {
-    private const val RATE = 8000
-    private const val FRAME = 320 // samples per frame = 40 ms at 8 kHz
-    private const val MAX_QUEUED_FRAMES = 10 // cap playback lag at ~0.4 s
+    private const val RATE = 16000
+    private const val FRAME = 320                 // samples per frame = 20 ms at 16 kHz
+    private const val FRAME_NS = 20_000_000L
+    private const val BITRATE = 24000
+    private const val PREFILL = 4                 // frames buffered before a speaker starts playing (80 ms)
+    private const val MAX_QUEUE = 10              // if a speaker's backlog passes this...
+    private const val TRIM_TO = 5                 // ...skip ahead to this, so lag can't pile up
+    private const val CONCEAL_FRAMES = 2          // frames of loss concealment before giving up
     private const val TALKING_WINDOW_MS = 600L
+    private const val TYPE_AUDIO: Byte = 0
+    private const val TYPE_END: Byte = 1
 
     private val uid: String = UUID.randomUUID().toString().take(6) // random, per launch
     private var myName = "Driver|$uid"
@@ -54,8 +71,16 @@ object Radio {
     private val found = HashSet<String>()              // endpoint ids currently seen by discovery
     private val rawNames = HashMap<String, String>()   // endpoint id -> "<name>|<id>"
     private val lastHeard = HashMap<String, Long>()    // endpoint id -> last audio time
+    private val quality = HashMap<String, Int>()       // endpoint id -> Nearby bandwidth quality
 
-    private val playQueue = LinkedBlockingQueue<ByteArray>()
+    /** Receive-side state for one remote speaker. Guarded by synchronized(this sender). */
+    private class Sender(val decoder: OpusDecoder) {
+        val queue = java.util.ArrayDeque<ByteArray>()
+        var playing = false
+        var misses = 0
+    }
+
+    private val senders = ConcurrentHashMap<String, Sender>()
     private val main = Handler(Looper.getMainLooper())
 
     private lateinit var client: ConnectionsClient
@@ -107,8 +132,9 @@ object Radio {
             found.clear()
             rawNames.clear()
             lastHeard.clear()
+            quality.clear()
         }
-        playQueue.clear()
+        senders.clear()
         player?.interrupt()
     }
 
@@ -162,7 +188,8 @@ object Radio {
                 id = raw,
                 name = display(raw),
                 connected = ids.any { peers.contains(it) },
-                talking = ids.any { val heard = lastHeard[it]; heard != null && now - heard < TALKING_WINDOW_MS }
+                talking = ids.any { val heard = lastHeard[it]; heard != null && now - heard < TALKING_WINDOW_MS },
+                quality = ids.mapNotNull { quality[it] }.maxOrNull() ?: 0
             )
         }.sortedWith(compareByDescending<Dev> { it.connected }.thenBy { it.name.lowercase() })
     }
@@ -222,11 +249,17 @@ object Radio {
         }
 
         override fun onDisconnected(id: String) {
+            senders.remove(id)
             synchronized(peers) {
                 peers.remove(id)
                 lastHeard.remove(id)
+                quality.remove(id)
                 if (!found.contains(id)) rawNames.remove(id)
             }
+        }
+
+        override fun onBandwidthChanged(id: String, info: BandwidthInfo) {
+            synchronized(peers) { quality[id] = info.quality }
         }
     }
 
@@ -253,9 +286,26 @@ object Radio {
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(id: String, payload: Payload) {
             val bytes = payload.asBytes() ?: return
+            if (bytes.isEmpty()) return
+            val s = senders.getOrPut(id) { Sender(OpusDecoder(RATE, 1)) }
+
+            if (bytes[0] == TYPE_END) { // they let go of the button: stop immediately, no tail
+                synchronized(s) {
+                    s.queue.clear()
+                    s.playing = false
+                    s.misses = 0
+                }
+                synchronized(peers) { lastHeard.remove(id) }
+                return
+            }
+
             synchronized(peers) { lastHeard[id] = SystemClock.elapsedRealtime() }
-            while (playQueue.size >= MAX_QUEUED_FRAMES) playQueue.poll()
-            playQueue.offer(bytes)
+            synchronized(s) {
+                s.queue.addLast(bytes.copyOfRange(1, bytes.size))
+                if (s.queue.size > MAX_QUEUE) {
+                    while (s.queue.size > TRIM_TO) s.queue.pollFirst() // skip ahead instead of lagging
+                }
+            }
         }
 
         override fun onPayloadTransferUpdate(id: String, update: PayloadTransferUpdate) {}
@@ -281,18 +331,77 @@ object Radio {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(minBuf, FRAME * 2 * 4))
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .setBufferSizeInBytes(maxOf(minBuf, FRAME * 2 * 3))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         track.play()
-        playQueue.clear()
+        senders.clear()
 
         player = thread(name = "rc-play") {
+            val mix = IntArray(FRAME)
+            val pcm = ShortArray(FRAME)
+            val out = ShortArray(FRAME)
+            val silence = ShortArray(FRAME)
+            var idle = true
+            var next = SystemClock.elapsedRealtimeNanos()
             try {
                 while (running) {
-                    val frame = playQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
-                    val pcm = ShortArray(frame.size) { ulawToLinear(frame[it]) }
-                    track.write(pcm, 0, pcm.size)
+                    java.util.Arrays.fill(mix, 0)
+                    var active = 0
+
+                    // Pull one 20 ms frame from every speaker who is currently playing, and mix them.
+                    for (s in senders.values) {
+                        var packet: ByteArray? = null
+                        var conceal = false
+                        synchronized(s) {
+                            if (!s.playing && s.queue.size >= PREFILL) s.playing = true
+                            if (s.playing) {
+                                packet = s.queue.pollFirst()
+                                if (packet != null) {
+                                    s.misses = 0
+                                } else {
+                                    s.misses++
+                                    if (s.misses > CONCEAL_FRAMES) s.playing = false else conceal = true
+                                }
+                            }
+                        }
+                        val p = packet
+                        val n = try {
+                            when {
+                                p != null -> s.decoder.decode(p, 0, p.size, pcm, 0, FRAME, false)
+                                conceal -> s.decoder.decode(null, 0, 0, pcm, 0, FRAME, false)
+                                else -> 0
+                            }
+                        } catch (e: Exception) {
+                            0
+                        }
+                        if (n > 0) {
+                            for (i in 0 until minOf(n, FRAME)) mix[i] += pcm[i]
+                            active++
+                        }
+                    }
+
+                    if (active > 0) {
+                        if (idle) { // small cushion so tiny timing wobbles don't click
+                            track.write(silence, 0, FRAME)
+                            idle = false
+                        }
+                        for (i in 0 until FRAME) out[i] = mix[i].coerceIn(-32768, 32767).toShort()
+                        track.write(out, 0, FRAME)
+                    } else {
+                        idle = true
+                    }
+
+                    // Keep time ourselves: one frame every 20 ms.
+                    next += FRAME_NS
+                    val now = SystemClock.elapsedRealtimeNanos()
+                    val wait = next - now
+                    if (wait > 0) {
+                        Thread.sleep(wait / 1_000_000, (wait % 1_000_000).toInt())
+                    } else if (wait < -100_000_000L) {
+                        next = now // fell far behind; resync rather than rushing
+                    }
                 }
             } catch (_: InterruptedException) {
                 // stop() was called
@@ -330,8 +439,14 @@ object Radio {
                 return@thread
             }
 
+            val encoder = OpusEncoder(RATE, 1, OpusApplication.OPUS_APPLICATION_VOIP)
+            encoder.setBitrate(BITRATE)
+            encoder.setComplexity(5)
+
             rec.startRecording()
             val pcm = ShortArray(FRAME)
+            val buf = ByteArray(1 + 400)
+            buf[0] = TYPE_AUDIO
             try {
                 while (talking && running) {
                     var got = 0
@@ -348,45 +463,27 @@ object Radio {
                         }
                         break // released mid-frame: drop the partial frame
                     }
-                    val out = ByteArray(FRAME) { linearToUlaw(pcm[it].toInt()) }
-                    val targets = synchronized(peers) { peers.toList() }
-                    if (targets.isNotEmpty()) {
-                        client.sendPayload(targets, Payload.fromBytes(out))
+                    val len = try {
+                        encoder.encode(pcm, 0, FRAME, buf, 1, buf.size - 1)
+                    } catch (e: Exception) {
+                        -1
+                    }
+                    if (len > 0) {
+                        val targets = synchronized(peers) { peers.toList() }
+                        if (targets.isNotEmpty()) {
+                            client.sendPayload(targets, Payload.fromBytes(buf.copyOf(len + 1)))
+                        }
                     }
                 }
             } finally {
+                // Tell listeners we let go, so they stop right away instead of trailing off.
+                val targets = synchronized(peers) { peers.toList() }
+                if (targets.isNotEmpty() && ::client.isInitialized) {
+                    client.sendPayload(targets, Payload.fromBytes(byteArrayOf(TYPE_END)))
+                }
                 try { rec.stop() } catch (_: IllegalStateException) {}
                 rec.release()
             }
         }
-    }
-
-    // ---- G.711 mu-law codec (tiny, no dependencies) ------------------------
-
-    private const val BIAS = 0x84
-    private const val CLIP = 32635
-
-    private fun linearToUlaw(sample: Int): Byte {
-        var s = sample
-        val sign = if (s < 0) { s = -s; 0x80 } else 0
-        if (s > CLIP) s = CLIP
-        s += BIAS
-        var exponent = 7
-        var mask = 0x4000
-        while (exponent > 0 && (s and mask) == 0) {
-            exponent--
-            mask = mask shr 1
-        }
-        val mantissa = (s shr (exponent + 3)) and 0x0F
-        return (sign or (exponent shl 4) or mantissa).inv().toByte()
-    }
-
-    private fun ulawToLinear(b: Byte): Short {
-        val u = b.toInt().inv() and 0xFF
-        val sign = u and 0x80
-        val exponent = (u shr 4) and 0x07
-        val mantissa = u and 0x0F
-        val magnitude = (((mantissa shl 3) + BIAS) shl exponent) - BIAS
-        return (if (sign != 0) -magnitude else magnitude).toShort()
     }
 }

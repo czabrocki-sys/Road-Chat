@@ -227,7 +227,7 @@ class MainActivity : Activity() {
     private fun renderDevices() {
         val devs = if (Radio.running) Radio.devices() else emptyList()
         val key = "${Radio.running}:$channel:" +
-            devs.joinToString(",") { "${it.id}/${it.name}/${it.connected}/${it.talking}" }
+            devs.joinToString(",") { "${it.id}/${it.name}/${it.connected}/${it.talking}/${it.quality}" }
         if (key == lastDeviceKey) return
         lastDeviceKey = key
 
@@ -245,7 +245,12 @@ class MainActivity : Activity() {
         for (d in devs) {
             val (color, tag) = when {
                 d.talking -> "#E5484D" to "talking"
-                d.connected -> "#2EB872" to "connected"
+                d.connected -> "#2EB872" to when (d.quality) {
+                    1 -> "connected, link LOW"
+                    2 -> "connected, link MEDIUM"
+                    3 -> "connected, link HIGH"
+                    else -> "connected"
+                }
                 else -> "#8A94A3" to "in range"
             }
             deviceList.addView(
