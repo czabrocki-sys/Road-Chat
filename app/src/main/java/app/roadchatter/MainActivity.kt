@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -34,6 +35,8 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var powerButton: Button
     private lateinit var pttButton: Button
+    private lateinit var lockButton: Button
+    private lateinit var micText: TextView
     private lateinit var nameInput: EditText
     private lateinit var deviceHeader: TextView
     private lateinit var deviceList: LinearLayout
@@ -66,7 +69,8 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         ui.removeCallbacks(ticker)
-        Radio.setTalking(false) // never leave the mic open when the screen goes away
+        // Release hold-to-talk when the screen goes away, but keep a deliberately locked mic live.
+        if (!Radio.micLocked) Radio.setTalking(false)
         saveSettings()
         super.onPause()
     }
@@ -126,6 +130,11 @@ class MainActivity : Activity() {
         statusText = label("", 18f, "#8A94A3", Gravity.CENTER)
         root.addView(statusText, matchWrap(top = dp(8)))
 
+        micText = label("", 22f, "#8A94A3", Gravity.CENTER).apply {
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        root.addView(micText, matchWrap(top = dp(4)))
+
         deviceHeader = label("", 13f, "#8A94A3", Gravity.START)
         root.addView(deviceHeader, matchWrap(top = dp(10)))
 
@@ -146,9 +155,11 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             setOnTouchListener { v, e ->
                 when (e.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> Radio.setTalking(true)
+                    // A touch while the mic is locked releases the lock.
+                    MotionEvent.ACTION_DOWN ->
+                        if (Radio.micLocked) Radio.setMicLock(false) else Radio.setTalking(true)
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        Radio.setTalking(false)
+                        if (!Radio.micLocked) Radio.setTalking(false)
                         v.performClick()
                     }
                 }
@@ -161,6 +172,13 @@ class MainActivity : Activity() {
                 .apply { topMargin = dp(14) }
         )
 
+        lockButton = Button(this).apply {
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setOnClickListener { Radio.setMicLock(!Radio.micLocked) }
+        }
+        root.addView(lockButton, matchWrap(top = dp(10)))
+
         setContentView(root)
         render()
     }
@@ -172,8 +190,20 @@ class MainActivity : Activity() {
         powerButton.text = if (Radio.running) "GO OFF AIR" else "GO ON AIR"
         powerButton.background = pill(if (Radio.running) "#3A3F47" else "#1F8A4C")
 
+        val talkers = Radio.talkers()
+        micText.text = if (talkers.isEmpty()) "Channel quiet" else "ON THE MIC: " + talkers.joinToString(", ")
+        micText.setTextColor(Color.parseColor(if (talkers.isEmpty()) "#6B7480" else "#E5484D"))
+
+        lockButton.isEnabled = Radio.running
+        lockButton.text = if (Radio.micLocked) "MIC LOCKED ON - TAP TO RELEASE" else "LOCK MIC ON"
+        lockButton.background = pill(if (Radio.micLocked) "#D93636" else "#2A2E35")
+
         pttButton.isEnabled = Radio.running
-        pttButton.text = if (Radio.isTalking()) "TALKING..." else "HOLD TO TALK"
+        pttButton.text = when {
+            Radio.micLocked -> "MIC LIVE\n(tap to mute)"
+            Radio.isTalking() -> "TALKING..."
+            else -> "HOLD TO TALK"
+        }
         pttButton.background = pill(
             when {
                 !Radio.running -> "#2A2E35"

@@ -65,6 +65,8 @@ object Radio {
     @Volatile var running = false
         private set
     @Volatile private var talking = false
+    @Volatile var micLocked = false // mic latched open until released
+        private set
     @Volatile private var error: String? = null
 
     // ---- public API -------------------------------------------------------
@@ -94,6 +96,7 @@ object Radio {
     fun stop() {
         running = false
         talking = false
+        micLocked = false
         if (::client.isInitialized) {
             client.stopAdvertising()
             client.stopDiscovery()
@@ -119,9 +122,33 @@ object Radio {
         }
     }
 
+    /** Latch the mic open (on) or release it (off). */
+    fun setMicLock(on: Boolean) {
+        if (!running) {
+            micLocked = false
+            return
+        }
+        micLocked = on
+        setTalking(on)
+    }
+
     fun isTalking() = talking
 
     fun isReceiving() = speakerName() != null
+
+    /** Everyone transmitting right now, you first, then others by most recent. */
+    fun talkers(): List<String> {
+        val others = synchronized(peers) {
+            val now = SystemClock.elapsedRealtime()
+            lastHeard.entries
+                .filter { now - it.value < TALKING_WINDOW_MS }
+                .sortedByDescending { it.value }
+                .mapNotNull { rawNames[it.key] }
+                .distinct()
+                .map { display(it) }
+        }
+        return (if (talking) listOf("You") else emptyList()) + others
+    }
 
     fun peerCount(): Int = synchronized(peers) { peers.size }
 
@@ -313,7 +340,14 @@ object Radio {
                         if (n <= 0) break
                         got += n
                     }
-                    if (got < FRAME) break // released mid-frame: drop the partial frame
+                    if (got < FRAME) {
+                        if (talking) { // the mic died while it should be live (not a normal release)
+                            error = "Microphone stopped"
+                            talking = false
+                            micLocked = false
+                        }
+                        break // released mid-frame: drop the partial frame
+                    }
                     val out = ByteArray(FRAME) { linearToUlaw(pcm[it].toInt()) }
                     val targets = synchronized(peers) { peers.toList() }
                     if (targets.isNotEmpty()) {
