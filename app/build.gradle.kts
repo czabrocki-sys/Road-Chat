@@ -3,6 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// CI provides a stable signing key through these variables (see .github/workflows/build.yml).
+// Without them (a local build) the debug key is used.
+val keystorePath: String? = System.getenv("KEYSTORE_PATH")
+
 android {
     namespace = "app.roadchatter"
     compileSdk = 34
@@ -11,8 +15,20 @@ android {
         applicationId = "app.roadchatter"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        // Android only installs an update if versionCode goes up, so CI numbers it by build.
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        versionName = "0.4"
+    }
+
+    signingConfigs {
+        if (keystorePath != null) {
+            create("ci") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = "roadchatter"
+                keyPassword = System.getenv("KEYSTORE_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -23,9 +39,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Signed with the debug key so the APK installs directly (sideloading).
-            // Use a real keystore if you ever publish to the Play Store.
-            signingConfig = signingConfigs.getByName("debug")
+            // Sideloaded APK: signed with the CI key when present, otherwise the debug key.
+            signingConfig = if (keystorePath != null) {
+                signingConfigs.getByName("ci")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -39,7 +58,7 @@ android {
 }
 
 dependencies {
-    // The only dependency: Google's Nearby Connections (device-to-device, no server).
+    // Google's Nearby Connections (device-to-device, no server).
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
     // Pure-Java Opus codec (wideband voice at ~24 kbps).
     implementation("io.github.jaredmdobson:concentus:1.0.2")

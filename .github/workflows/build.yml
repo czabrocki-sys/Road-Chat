@@ -2,7 +2,12 @@ name: Build APK
 
 on:
   push:
+    branches: [main]
   workflow_dispatch:
+
+# Needed to publish the download on the Releases page.
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -19,10 +24,64 @@ jobs:
         with:
           gradle-version: 8.9
 
+      # Android only installs an update over an existing app if both APKs are signed with the SAME key.
+      # The key is created on the first build and kept in the Actions cache (never committed to the repo),
+      # so every later build is signed identically and installs as a normal update.
+      - name: Restore signing key
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rc-signing
+          key: roadchatter-signing-key-v1
+
+      - name: Prepare signing key
+        run: |
+          mkdir -p "$RUNNER_TEMP/rc-signing"
+          cd "$RUNNER_TEMP/rc-signing"
+          if [ ! -f release.jks ] || [ ! -f pass.txt ]; then
+            echo "No saved signing key found, creating one"
+            openssl rand -hex 16 > pass.txt
+            keytool -genkeypair -keystore release.jks -alias roadchatter \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$(cat pass.txt)" -keypass "$(cat pass.txt)" \
+              -dname "CN=RoadChatter"
+          fi
+          PASS="$(cat pass.txt)"
+          echo "::add-mask::$PASS"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/rc-signing/release.jks" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
+
       - name: Build release APK
         run: gradle assembleRelease
+
+      - name: Name the APK
+        run: cp app/build/outputs/apk/release/app-release.apk RoadChatter.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: RoadChatter-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: RoadChatter.apk
+
+      # One permanent link that always serves the newest build, no GitHub login needed:
+      # https://github.com/<owner>/<repo>/releases/latest/download/RoadChatter.apk
+      - name: Publish release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          {
+            echo "Build ${{ github.run_number }}"
+            echo
+            echo "Latest change: $(printf '%s' "$COMMIT_MSG" | head -n 1)"
+            echo
+            echo "**Install:** download \`RoadChatter.apk\` on your Android phone and open it."
+            echo "If Android asks, allow installs from your browser or Files app."
+            echo
+            echo "Everyone in a room or channel should run the same build."
+          } > notes.md
+          gh release create latest RoadChatter.apk \
+            --target "$GITHUB_SHA" \
+            --title "RoadChatter build ${{ github.run_number }}" \
+            --notes-file notes.md \
+            --latest

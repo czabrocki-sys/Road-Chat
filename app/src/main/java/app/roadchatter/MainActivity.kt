@@ -31,13 +31,21 @@ import android.widget.Toast
 class MainActivity : Activity() {
 
     private var channel = 19 // CB channel 19, naturally
+    private var roomMode = false
+
+    private lateinit var publicBtn: Button
+    private lateinit var roomBtn: Button
+    private lateinit var channelRow: LinearLayout
+    private lateinit var roomBox: LinearLayout
     private lateinit var channelText: TextView
     private lateinit var statusText: TextView
+    private lateinit var micText: TextView
     private lateinit var powerButton: Button
     private lateinit var pttButton: Button
     private lateinit var lockButton: Button
-    private lateinit var micText: TextView
     private lateinit var nameInput: EditText
+    private lateinit var roomInput: EditText
+    private lateinit var passInput: EditText
     private lateinit var deviceHeader: TextView
     private lateinit var deviceList: LinearLayout
     private var lastDeviceKey = ""
@@ -59,6 +67,7 @@ class MainActivity : Activity() {
                 WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         )
         channel = prefs.getInt("channel", 19)
+        roomMode = prefs.getBoolean("roomMode", false)
         buildUi()
     }
 
@@ -82,35 +91,59 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#111418"))
-            setPadding(pad, pad + dp(12), pad, pad)
-            isFocusableInTouchMode = true // keeps the name box from grabbing focus on launch
+            setPadding(pad, pad + dp(8), pad, pad)
+            isFocusableInTouchMode = true // keeps the text boxes from grabbing focus on launch
         }
 
         root.addView(label("ROADCHATTER", 14f, "#8A94A3", Gravity.CENTER))
 
-        val channelRow = LinearLayout(this).apply {
+        // Public channel / private room switch
+        val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        publicBtn = modeButton("PUBLIC CHANNEL") { setMode(false) }
+        roomBtn = modeButton("PRIVATE ROOM") { setMode(true) }
+        modeRow.addView(publicBtn, LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(6) })
+        modeRow.addView(roomBtn, LinearLayout.LayoutParams(0, dp(44), 1f).apply { leftMargin = dp(6) })
+        root.addView(modeRow, matchWrap(top = dp(8)))
+
+        // Public: channel picker
+        channelRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         val minus = squareButton("-") { changeChannel(-1) }
         val plus = squareButton("+") { changeChannel(+1) }
-        channelText = label("CH $channel", 44f, "#FFFFFF", Gravity.CENTER)
-        channelRow.addView(minus, LinearLayout.LayoutParams(dp(64), dp(64)))
+        channelText = label("CH $channel", 40f, "#FFFFFF", Gravity.CENTER)
+        channelRow.addView(minus, LinearLayout.LayoutParams(dp(56), dp(56)))
         channelRow.addView(channelText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        channelRow.addView(plus, LinearLayout.LayoutParams(dp(64), dp(64)))
-        root.addView(channelRow, matchWrap(top = dp(8)))
+        channelRow.addView(plus, LinearLayout.LayoutParams(dp(56), dp(56)))
+        root.addView(channelRow, matchWrap(top = dp(6)))
 
-        nameInput = EditText(this).apply {
-            setText(prefs.getString("name", "") ?: "")
-            hint = "Your name (shown to others)"
-            setHintTextColor(Color.parseColor("#6B7480"))
-            setTextColor(Color.WHITE)
-            textSize = 18f
-            filters = arrayOf(InputFilter.LengthFilter(20))
+        // Private: room name + password
+        roomBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        roomInput = textBox("Room name", prefs.getString("room", "") ?: "", 24).apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_NEXT
+        }
+        passInput = textBox("Room password (4+ characters)", prefs.getString("pass", "") ?: "", 32).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setOnEditorActionListener { v, _, _ ->
+                hideKeyboard(v)
+                v.clearFocus()
+                true
+            }
+        }
+        roomBox.addView(roomInput, matchWrap())
+        roomBox.addView(passInput, matchWrap(top = dp(8)))
+        roomBox.addView(
+            label("Everyone in your group types the same name and password.", 13f, "#6B7480", Gravity.START),
+            matchWrap(top = dp(6))
+        )
+        root.addView(roomBox, matchWrap(top = dp(8)))
+
+        nameInput = textBox("Your name (shown to others)", prefs.getString("name", "") ?: "", 20).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
             imeOptions = EditorInfo.IME_ACTION_DONE
-            background = pill("#2A2E35")
-            setPadding(dp(16), dp(10), dp(16), dp(10))
             setOnEditorActionListener { v, _, _ ->
                 applyName()
                 hideKeyboard(v)
@@ -118,31 +151,31 @@ class MainActivity : Activity() {
                 true
             }
         }
-        root.addView(nameInput, matchWrap(top = dp(10)))
+        root.addView(nameInput, matchWrap(top = dp(8)))
 
         powerButton = Button(this).apply {
             textSize = 18f
             setTextColor(Color.WHITE)
             setOnClickListener { togglePower() }
         }
-        root.addView(powerButton, matchWrap(top = dp(10)))
+        root.addView(powerButton, matchWrap(top = dp(8)))
 
-        statusText = label("", 18f, "#8A94A3", Gravity.CENTER)
-        root.addView(statusText, matchWrap(top = dp(8)))
+        statusText = label("", 17f, "#8A94A3", Gravity.CENTER)
+        root.addView(statusText, matchWrap(top = dp(6)))
 
-        micText = label("", 22f, "#8A94A3", Gravity.CENTER).apply {
+        micText = label("", 20f, "#8A94A3", Gravity.CENTER).apply {
             setTypeface(typeface, Typeface.BOLD)
         }
-        root.addView(micText, matchWrap(top = dp(4)))
+        root.addView(micText, matchWrap(top = dp(2)))
 
         deviceHeader = label("", 13f, "#8A94A3", Gravity.START)
-        root.addView(deviceHeader, matchWrap(top = dp(10)))
+        root.addView(deviceHeader, matchWrap(top = dp(8)))
 
         deviceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(this).apply {
             addView(deviceList)
             background = pill("#181C22")
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setPadding(dp(14), dp(6), dp(14), dp(6))
         }
         root.addView(
             scroll,
@@ -151,7 +184,7 @@ class MainActivity : Activity() {
         )
 
         pttButton = Button(this).apply {
-            textSize = 28f
+            textSize = 26f
             setTextColor(Color.WHITE)
             setOnTouchListener { v, e ->
                 when (e.actionMasked) {
@@ -169,7 +202,7 @@ class MainActivity : Activity() {
         root.addView(
             pttButton,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.5f)
-                .apply { topMargin = dp(14) }
+                .apply { topMargin = dp(12) }
         )
 
         lockButton = Button(this).apply {
@@ -177,7 +210,7 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             setOnClickListener { Radio.setMicLock(!Radio.micLocked) }
         }
-        root.addView(lockButton, matchWrap(top = dp(10)))
+        root.addView(lockButton, matchWrap(top = dp(8)))
 
         setContentView(root)
         render()
@@ -186,6 +219,21 @@ class MainActivity : Activity() {
     private fun render() {
         channelText.text = "CH $channel"
         statusText.text = Radio.statusLine()
+
+        // Mode switch and room fields can only change while off air, so a group is never half-changed.
+        val off = !Radio.running
+        publicBtn.background = pill(if (!roomMode) "#2B6CB0" else "#2A2E35")
+        roomBtn.background = pill(if (roomMode) "#2B6CB0" else "#2A2E35")
+        publicBtn.isEnabled = off
+        roomBtn.isEnabled = off
+        publicBtn.alpha = if (off) 1f else 0.6f
+        roomBtn.alpha = if (off) 1f else 0.6f
+        channelRow.visibility = if (roomMode) View.GONE else View.VISIBLE
+        roomBox.visibility = if (roomMode) View.VISIBLE else View.GONE
+        roomInput.isEnabled = off
+        passInput.isEnabled = off
+        roomInput.alpha = if (off) 1f else 0.6f
+        passInput.alpha = if (off) 1f else 0.6f
 
         powerButton.text = if (Radio.running) "GO OFF AIR" else "GO ON AIR"
         powerButton.background = pill(if (Radio.running) "#3A3F47" else "#1F8A4C")
@@ -226,26 +274,34 @@ class MainActivity : Activity() {
     /** Rebuilds the list only when something about it actually changed. */
     private fun renderDevices() {
         val devs = if (Radio.running) Radio.devices() else emptyList()
-        val key = "${Radio.running}:$channel:" +
-            devs.joinToString(",") { "${it.id}/${it.name}/${it.connected}/${it.talking}/${it.quality}" }
+        val roomLabel = roomInput.text.toString().trim()
+        val key = "${Radio.running}:$roomMode:$channel:$roomLabel:" +
+            devs.joinToString(",") { "${it.id}/${it.name}/${it.state}/${it.talking}/${it.quality}" }
         if (key == lastDeviceKey) return
         lastDeviceKey = key
 
+        val where = if (roomMode) "ROOM ${roomLabel.uppercase()}" else "CHANNEL $channel"
         deviceHeader.text = if (Radio.running) {
-            "CHANNEL $channel: ${devs.count { it.connected }} connected, ${devs.size} in range"
+            "$where: ${devs.count { it.connected }} connected, ${devs.size} total"
         } else {
             "NEARBY DEVICES"
         }
 
         deviceList.removeAllViews()
         if (devs.isEmpty()) {
-            val hint = if (Radio.running) "Searching for other phones on this channel..." else "Go on air to see who's around."
+            val hint = when {
+                !Radio.running -> "Go on air to see who's around."
+                roomMode -> "Waiting for people in this room..."
+                else -> "Searching for other phones on this channel..."
+            }
             deviceList.addView(label(hint, 15f, "#6B7480", Gravity.START))
         }
         for (d in devs) {
             val (color, tag) = when {
                 d.talking -> "#E5484D" to "talking"
-                d.connected -> "#2EB872" to when (d.quality) {
+                d.state == DEV_DENIED -> "#E0A030" to "password mismatch"
+                d.state == DEV_RELAY -> "#5AA9FF" to "via relay"
+                d.state == DEV_DIRECT -> "#2EB872" to when (d.quality) {
                     1 -> "connected, link LOW"
                     2 -> "connected, link MEDIUM"
                     3 -> "connected, link HIGH"
@@ -271,30 +327,64 @@ class MainActivity : Activity() {
     private fun saveSettings() {
         prefs.edit()
             .putString("name", nameInput.text.toString().trim())
+            .putString("room", roomInput.text.toString().trim())
+            .putString("pass", passInput.text.toString())
             .putInt("channel", channel)
+            .putBoolean("roomMode", roomMode)
             .apply()
+    }
+
+    private fun startRadio() {
+        Radio.start(
+            this, currentName(), channel,
+            if (roomMode) roomInput.text.toString() else null,
+            if (roomMode) passInput.text.toString() else null
+        )
     }
 
     /** Saves the name and, if already on air, rejoins so others see the new name. */
     private fun applyName() {
         saveSettings()
-        if (Radio.running) Radio.start(this, channel, currentName())
+        if (Radio.running) startRadio()
+    }
+
+    private fun setMode(room: Boolean) {
+        if (Radio.running) return
+        roomMode = room
+        saveSettings()
+        render()
     }
 
     private fun changeChannel(delta: Int) {
         channel = ((channel - 1 + delta + 40) % 40) + 1
         saveSettings()
-        if (Radio.running) Radio.start(this, channel, currentName()) // retune
+        if (Radio.running && !roomMode) startRadio() // retune
         render()
+    }
+
+    private fun roomIsValid(): Boolean {
+        if (roomInput.text.toString().isBlank()) {
+            Toast.makeText(this, "Enter a room name first", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        if (passInput.text.length < 4) {
+            Toast.makeText(this, "The room password needs at least 4 characters", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        return true
     }
 
     private fun togglePower() {
         hideKeyboard(nameInput)
         nameInput.clearFocus()
+        roomInput.clearFocus()
+        passInput.clearFocus()
         saveSettings()
         if (Radio.running) {
             Radio.stop()
             stopService(Intent(this, KeepAliveService::class.java))
+        } else if (roomMode && !roomIsValid()) {
+            return
         } else if (missingPermissions().isEmpty()) {
             goOnAir()
         } else {
@@ -305,7 +395,7 @@ class MainActivity : Activity() {
 
     private fun goOnAir() {
         startForegroundService(Intent(this, KeepAliveService::class.java))
-        Radio.start(this, channel, currentName())
+        startRadio()
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
@@ -364,6 +454,26 @@ class MainActivity : Activity() {
             textSize = size
             setTextColor(Color.parseColor(color))
             this.gravity = gravity
+        }
+
+    private fun textBox(hintText: String, value: String, maxLen: Int) =
+        EditText(this).apply {
+            setText(value)
+            hint = hintText
+            setHintTextColor(Color.parseColor("#6B7480"))
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            filters = arrayOf(InputFilter.LengthFilter(maxLen))
+            background = pill("#2A2E35")
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+
+    private fun modeButton(text: String, onClick: () -> Unit) =
+        Button(this).apply {
+            this.text = text
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setOnClickListener { onClick() }
         }
 
     private fun squareButton(text: String, onClick: () -> Unit) =
